@@ -156,9 +156,9 @@ screen, candidate selection, refitting or sealed confirmation was performed.
   candidates plus a matching baseline, or 1,408 pair-condition shards and
   2,816 supplied-completion likelihood evaluations for the complete matrix.
 - Start with a bounded 60-minute session, including setup, then stop and retrieve
-  completed shards. At the last observed roughly $0.59/hour compute rate this is
-  roughly $0.59 compute, not a guaranteed total invoice; storage and bandwidth
-  are separate. Recheck price before launch and use a $1 session allowance.
+  completed shards. At the last observed roughly \$0.59/hour compute rate this is
+  roughly \$0.59 compute, not a guaranteed total invoice; storage and bandwidth
+  are separate. Recheck price before launch and use a \$1 session allowance.
   Arm shutdown before inference and stop early on errors or unexpected usage.
 - Do not promise completion within that session: exact scoring performs one
   fresh forward pass per supplied target. Measure throughput and token counts

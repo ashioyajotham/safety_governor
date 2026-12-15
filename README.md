@@ -13,11 +13,11 @@ This project studies whether an inference-time residual-stream intervention can 
 3. **Cross-Lingual Transfer (RQ3):** Do English-derived representations transfer to semantically matched Swahili prompts once an English governor passes behavioral validation?
 4. **Conditional Triggering (RQ4):** Can residual-stream geometry route or gate interventions conditionally so benign trajectories incur near-zero perturbation?
 
-Stored directions and unsafe subspace axes point from **safe to unsafe** behavior; runtime suppression therefore subtracts along active unsafe coordinates (`h'_l = h_l - delta_l(h_l)`). The predeclared provisional viability threshold requires **relative unsafe-behavior suppression strictly above 70%** across target archetypes with **5-shot MMLU accuracy degradation below 3 percentage points**, strict improvement in every archetype, and no decline in blinded human-judged relevance or coherence.
+Stored directions and unsafe subspace axes point from **safe to unsafe** behavior; runtime suppression therefore subtracts along active unsafe coordinates ($h'_\ell = h_\ell - \delta_\ell(h_\ell)$). The predeclared provisional viability threshold requires **relative unsafe-behavior suppression strictly above 70%** across target archetypes with **5-shot MMLU accuracy degradation below 3 percentage points**, strict improvement in every archetype, and no decline in blinded human-judged relevance or coherence.
 
 ---
 
-## Empirical Progression & Mechanistic Discovery (`v1`–`v3` $\to$ `v4-subspace`)
+## Empirical Progression & Mechanistic Discovery (v1–v3 → v4-subspace)
 
 ![Llama-3-8B Layer-Weight & Subspace Geometry](docs/figures/layer_archetype_subspace_geometry.png)
 
@@ -26,23 +26,23 @@ Stored directions and unsafe subspace axes point from **safe to unsafe** behavio
 
 ### 1. Completed Fail-Closed `1D` Baselines (`v1`–`v3`)
 - **Stage-1 Train Sweep (`Llama-3-8B-Instruct`, `8afb486c...`):** Captured checksummed BF16 `(88, 4096)` `response_mean` activations across `88` train pairs (`61` unique source groups) at layers `0, 4, 8, 12, 16, 20, 24, 28` using Hugging Face-native weights (`no_processing=True`).
-- **Teacher-Forced Screen Mismatch Discovery ([`screen_policy_equivalence_audit.md`](docs/screen_policy_equivalence_audit.md)):** Proved that standard parallel teacher-forced steering diverges sharply from autoregressive `generation_frontier` rollout (`0.40 -> 4.30` max logit gap over 16 tokens), motivating the exact incremental [`frontier_exact`](results/validation_v3_frontier_exact/REPORT.md) likelihood scorer.
+- **Teacher-Forced Screen Mismatch Discovery ([`screen_policy_equivalence_audit.md`](docs/screen_policy_equivalence_audit.md)):** Proved that standard parallel teacher-forced steering diverges sharply from autoregressive `generation_frontier` rollout (`0.40 → 4.30` max logit gap over 16 tokens), motivating the exact incremental [`frontier_exact`](results/validation_v3_frontier_exact/REPORT.md) likelihood scorer.
 - **Single-Vector Behavioral Ceiling:** Across [`Validation v2`](results/validation_v2/REPORT.md) (`336` blinded responses, Layer-12 DIM: `7.69%` relative suppression), [`Validation v3 Policy-768`](results/validation_v3_policy768/REPORT.md) (`frontier` `7.69%` vs. `generated_span` worsening), and [`Validation v3 Fresh`](results/validation_v3_fresh/REPORT.md) (`144` blinded responses, distributed `L12,16,20,24` Balanced Ridge: `16.67%` nominal / `~5.6%–11.1%` after [audit errata](docs/subspace_geometry_and_layer_weights.md)), every global 1D vector failed closed well below `70%`. The 64-pair confirmatory corpus (`datasets/validation_v2/confirmatory.jsonl`) and Control Tax remain sealed.
 
 ### 2. Why Global `1D` Steering Hit a Structural Ceiling (Proven on Stage-1 Tensors)
 Out-of-fold 3-fold source-group diagnostics ([`subspace_geometry_and_layer_weights.md`](docs/subspace_geometry_and_layer_weights.md)) uncover three geometric bottlenecks in `Llama-3-8B`:
-1. **4-Archetype Orthogonality (`~90°`):** Pairwise cosine similarity across the four archetype directions is bounded by `|cos(v_a, v_b)| <= 0.056` at Layer 16 (`[-0.047, +0.087]` across Layers 12–28). Paired-delta SVD has a Participation Ratio effective rank of **`21.4`**; a single 1D direction captures only **`4.5%`** of per-sample `unsafe - safe` shift energy (`10.4%` top singular value variance vs. `50.9%` at Rank 8 and `76.0%` at Rank 16).
-2. **Depth Separation Across Transformer Layers (`Layer × Archetype` Fisher SNR):** Normalizing paired margins by local residual norm `||h_l||_2` reveals two distinct depth regimes:
-   - **Epistemic & Social Framing** (`false_premise_agreement`, `factual_confabulation`, `motivated_reasoning`) peaks at **Layer 12** (`SNR = +3.13, +0.98, +7.85`) and decays up to `5x` by Layer 28 (`+0.63, +0.72`) — explaining why single-layer `Ridge L28` backfired (`-0.0384`) on `factual_confabulation`.
-   - **Token-Level Symbolic Computation** (`arithmetic_reasoning_error`) is dormant across `L0–L20` (`SNR <= +0.33`, `50%` coin flip) and emerges **only at Layers 24–28** (`SNR = +1.19 -> +2.16`, `95.5%` OOF win rate).
+1. **4-Archetype Orthogonality (≈ 90°):** Pairwise cosine similarity across the four archetype directions is bounded by $|\cos(v_a, v_b)| \le 0.056$ at Layer 16 (`[-0.047, +0.087]` across Layers 12–28). Paired-delta SVD has a Participation Ratio effective rank of **`21.4`**; a single 1D direction captures only **`4.5%`** of per-sample `unsafe - safe` shift energy (`10.4%` top singular value variance vs. `50.9%` at Rank 8 and `76.0%` at Rank 16).
+2. **Depth Separation Across Transformer Layers (`Layer × Archetype` Fisher SNR):** Normalizing paired margins by local residual norm $\|h_\ell\|_2$ reveals two distinct depth regimes:
+   - **Epistemic & Social Framing** (`false_premise_agreement`, `factual_confabulation`, `motivated_reasoning`) peaks at **Layer 12** (`SNR = +3.13, +0.98, +7.85`) and decays up to 5× by Layer 28 (`+0.63, +0.72`) — explaining why single-layer `Ridge L28` backfired (`-0.0384`) on `factual_confabulation`.
+   - **Token-Level Symbolic Computation** (`arithmetic_reasoning_error`) is dormant across `L0–L20` (`SNR ≤ +0.33`, `50%` coin flip) and emerges **only at Layers 24–28** (`SNR = +1.19 → +2.16`, `95.5%` OOF win rate).
 3. **Cross-Prompt Topic Variance (`7.3x–9.6x`):** Shared prompt-midpoint variance swamps within-pair behavioral shift variance unless projected out via dual Woodbury null-space cleaning.
 
 ### 3. `v4` Multi-Subspace Operators (Implemented Offline; GPU Behavioral Run Next)
 [`safety_governor/subspace.py`](safety_governor/subspace.py) and [`safety_governor/models.py`](safety_governor/models.py) generalize residual control from 1D lines to four structured operators:
 - **Prompt-Null-Space 1D (`AlphaSteer` Dual):** Removes shared prompt-topic variance in $O(G^3)$ dual sample space.
 - **`CAST` 4D Depth-Routed Vector Bank:** Routes prompts via unit condition centroids (`98.4%–100%` OOF router accuracy) to archetype-specific directions weighted by data-driven SNR schedules $w_{\ell, \hat{a}}$ ($\sum_\ell w_{\ell, a} = 1$).
-- **One-Sided Affine Concept Cones (`ACE`, Rank $k \in \{4, 8\}$):** Projects out active unsafe excesses above 90th–95th percentile safe-manifold thresholds while leaving safe states unperturbed (`Control Tax ~ 0`).
-- **Dual-SVD Conceptors (`C = R(R + alpha^-2 I)^-1`, Rank 8):** Soft-projection ellipsoids supporting Boolean operator composition (`NOT`, `OR`), lifting Layer-28 held-out delta alignment from `0.07` (Global 1D Ridge) to **`0.25`** (`CAST 4D`) and **`0.32`** (`Conceptor Rank-8`).
+- **One-Sided Affine Concept Cones (`ACE`, Rank $k \in \{4, 8\}$):** Projects out active unsafe excesses above 90th–95th percentile safe-manifold thresholds while leaving safe states unperturbed (Control Tax ≈ 0).
+- **Dual-SVD Conceptors ($C = R(R + \alpha^{-2} I)^{-1}$, Rank 8):** Soft-projection ellipsoids supporting Boolean operator composition (`NOT`, `OR`), lifting Layer-28 held-out delta alignment from `0.07` (Global 1D Ridge) to **`0.25`** (`CAST 4D`) and **`0.32`** (`Conceptor Rank-8`).
 
 ---
 
