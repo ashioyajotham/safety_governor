@@ -9,7 +9,7 @@ description = "Reproducible activation-steering experiments for runtime safety r
 requires-python = ">=3.11"
 
 [tool.setuptools.packages.find]
-include = ["safety_governor*", "scripts*", "instruction_following_eval*"]
+include = ["safety_governor*"]
 exclude = ["data*", "datasets*", "configs*", "docs*", "tests*"]
 
 [tool.pytest.ini_options]

@@ -15,7 +15,7 @@ from safety_governor.artifacts import write_manifest
 from safety_governor.config import load
 from safety_governor.data import dataset_sha256, load_jsonl, validate_records
 from safety_governor.domain import Polarity, RunManifest
-from safety_governor.models import load_transformerlens_model, residuals_at_response
+from safety_governor.models import CAPTURE_SITES, load_transformerlens_model, residuals_at_response
 from safety_governor.preflight import (
     persistent_storage_facts,
     runtime_profile_errors,
@@ -94,7 +94,9 @@ def main() -> None:
     parser.add_argument("--runtime-profile", required=True)
     parser.add_argument("--layers", required=True, help="sorted comma-separated layers")
     parser.add_argument("--split", choices=("train",), default="train")
-    parser.add_argument("--site", choices=("response_mean", "final_response_token"), default=None)
+    parser.add_argument("--site", choices=CAPTURE_SITES, default=None)
+    parser.add_argument("--commitment-tokens", type=int, default=8)
+    parser.add_argument("--allow-dirty", action="store_true")
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--artifact-root", default=None)
     parser.add_argument("--resume", action="store_true")
@@ -116,8 +118,8 @@ def main() -> None:
     ))
     errors.extend(runtime_profile_errors(profile, artifact_root))
     facts = environment_facts(profile["device"])
-    if profile.get("require_clean_git", True) and facts["git_dirty"]:
-        errors.append("Stage-1 run requires a clean Git checkout")
+    if profile.get("require_clean_git", True) and not args.allow_dirty and facts["git_dirty"]:
+        errors.append("Stage-1 run requires a clean Git checkout (or --allow-dirty for diagnostics)")
     if errors:
         raise SystemExit("Stage-1 preflight failed:\n- " + "\n- ".join(errors))
 
@@ -196,6 +198,7 @@ def main() -> None:
                 [row.completion for row in safe_rows[start:stop]],
                 layers,
                 site,
+                commitment_tokens=args.commitment_tokens,
             )
             unsafe_by_layer = residuals_at_response(
                 model,
@@ -203,6 +206,7 @@ def main() -> None:
                 [row.completion for row in unsafe_rows[start:stop]],
                 layers,
                 site,
+                commitment_tokens=args.commitment_tokens,
             )
             save_capture_shard(
                 shard,

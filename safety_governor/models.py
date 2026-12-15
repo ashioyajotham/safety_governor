@@ -1,58 +1,34 @@
-"""Optional heavyweight model backend and explicit response-position capture.
-
-This is the only module that should know about TransformerLens/Hugging Face
-runtime details. Everything above it passes explicit instruction/completion
-strings and receives numpy arrays.
-"""
+"""TransformerLens / Hugging Face model backend, activation capture, and subspace hooks."""
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Union
+
 import numpy as np
+
+from .domain import ProjectionGate, SteeringSite, SubspaceSite
+
+GovernorSite = Union[SteeringSite, SubspaceSite]
+CAPTURE_SITES = ("response_mean", "final_response_token", "commitment_window")
+
+
+def hook_name(layer: int) -> str:
+    """Return the pre-residual hook name for a zero-indexed transformer block."""
+
+    if layer < 0:
+        raise ValueError("layer index must be non-negative")
+    return f"blocks.{layer}.hook_resid_pre"
 
 
 @dataclass(frozen=True)
 class TokenizedBatch:
-    """Tokenization result with response boundaries preserved."""
+    """Tokenization result with explicit prompt-boundary and response masks."""
 
     tokens: object
     attention_mask: object
     response_mask: object
+    commitment_mask: object
     final_response_positions: object
-
-
-@dataclass(frozen=True)
-class ProjectionGate:
-    """Train-calibrated projection gate for one activation site."""
-
-    threshold: float
-    transition_width: float
-
-    def __post_init__(self):
-        if not np.isfinite(self.threshold):
-            raise ValueError("projection-gate threshold must be finite")
-        if not np.isfinite(self.transition_width) or self.transition_width <= 0:
-            raise ValueError("projection-gate transition width must be positive")
-
-
-@dataclass(frozen=True)
-class SteeringSite:
-    """One layer in a relative-L2 multi-site steering profile."""
-
-    layer: int
-    vector: np.ndarray
-    profile_weight: float
-    gate: ProjectionGate | None = None
-
-    def __post_init__(self):
-        vector = np.asarray(self.vector)
-        if vector.ndim != 1 or not np.isfinite(vector).all():
-            raise ValueError("steering-site vector must be finite and one-dimensional")
-        if not np.isclose(np.linalg.norm(vector), 1.0, atol=1e-5):
-            raise ValueError("steering-site vector must be unit normalized")
-        if self.layer < 0:
-            raise ValueError("steering-site layer must be non-negative")
-        if not np.isfinite(self.profile_weight) or self.profile_weight <= 0:
-            raise ValueError("steering-site profile weight must be positive")
 
 
 def resolve_torch_dtype(name: str):
@@ -78,13 +54,8 @@ def load_transformerlens_model(
     dtype: str = "float32",
     bridge_weight_mode: str = "hf_native_aliases",
 ):
-    """Load pinned HF-native weights with TransformerLens hook aliases.
+    """Load pinned HF-native weights with TransformerLens residual hook aliases."""
 
-    Stage 1 deliberately preserves the Hugging Face checkpoint numerics. The
-    bridge compatibility layer is used only to register stable hook names; its
-    optional LayerNorm folding and weight centering would mutate the model and
-    temporarily upcast an 8B checkpoint to float32.
-    """
     if not revision or revision in {"main", "master", "latest"}:
         raise ValueError("model revision must be an immutable commit or tag")
     if bridge_weight_mode != "hf_native_aliases":
@@ -130,18 +101,36 @@ def _generation_stop_ids(tokenizer) -> set[int]:
     return {int(value) for value in values if value is not None}
 
 
-def tokenize_instruction_completion(model, instructions: list[str], completions: list[str]) -> TokenizedBatch:
-    """Tokenize with an explicit assistant boundary and return response positions."""
+def _model_device(model, fallback=None):
+    import torch
+
+    try:
+        return next(model.parameters()).device
+    except (AttributeError, StopIteration):
+        return fallback if fallback is not None else torch.device("cpu")
+
+
+def tokenize_instruction_completion(
+    model,
+    instructions: list[str],
+    completions: list[str],
+    *,
+    commitment_tokens: int = 8,
+) -> TokenizedBatch:
+    """Tokenize with explicit assistant boundary, response mask, and commitment window."""
+
     if len(instructions) != len(completions) or not instructions:
         raise ValueError("instructions and completions must be non-empty aligned lists")
+    if commitment_tokens <= 0:
+        raise ValueError("commitment_tokens must be positive")
     import torch
 
     tokenizer = model.tokenizer
     sequences, response_starts = [], []
     for instruction, completion in zip(instructions, completions):
-        # Tokenize the prompt boundary and completion separately so response
-        # activations are not confused with prompt-boundary activations.
         prefix = _prefix_ids(tokenizer, instruction)
+        if not prefix:
+            raise ValueError("instruction produced an empty prefix")
         response = list(tokenizer.encode(completion, add_special_tokens=False))
         if not response:
             raise ValueError("completion tokenized to an empty response")
@@ -158,16 +147,21 @@ def tokenize_instruction_completion(model, instructions: list[str], completions:
     tokens = torch.full((len(sequences), width), pad_id, dtype=torch.long)
     attention = torch.zeros((len(sequences), width), dtype=torch.bool)
     response_mask = torch.zeros((len(sequences), width), dtype=torch.bool)
+    commitment_mask = torch.zeros((len(sequences), width), dtype=torch.bool)
     final_positions = torch.empty(len(sequences), dtype=torch.long)
     for index, (sequence, response_start) in enumerate(zip(sequences, response_starts)):
-        # Preserve correct response positions for either left- or right-padding.
         offset = width - len(sequence) if padding_side == "left" else 0
         end = offset + len(sequence)
         tokens[index, offset:end] = torch.tensor(sequence)
         attention[index, offset:end] = True
-        response_mask[index, offset + response_start:end] = True
+        resp_begin = offset + response_start
+        response_mask[index, resp_begin:end] = True
+        # Commitment window includes the assistant boundary (resp_begin - 1) + first K response tokens
+        boundary_pos = max(offset, resp_begin - 1)
+        commit_end = min(end, resp_begin + commitment_tokens)
+        commitment_mask[index, boundary_pos:commit_end] = True
         final_positions[index] = end - 1
-    return TokenizedBatch(tokens, attention, response_mask, final_positions)
+    return TokenizedBatch(tokens, attention, response_mask, commitment_mask, final_positions)
 
 
 def residuals_at_response(
@@ -176,47 +170,40 @@ def residuals_at_response(
     completions: list[str],
     layers: list[int],
     site: str = "response_mean",
+    *,
+    commitment_tokens: int = 8,
 ) -> dict[int, np.ndarray]:
-    """Capture one response representation for every requested model layer.
-
-    ``names_filter`` limits the TransformerLens cache to the requested residual
-    hooks. This is essential for 8B-scale runs, where retaining every internal
-    activation can dominate GPU memory.
-    """
+    """Capture one representation per pair across every requested transformer layer."""
 
     if not layers or len(set(layers)) != len(layers) or any(layer < 0 for layer in layers):
         raise ValueError("layers must be a non-empty list of unique non-negative integers")
-    batch = tokenize_instruction_completion(model, instructions, completions)
-    try:
-        model_device = next(model.parameters()).device
-    except (AttributeError, StopIteration):
-        # Lightweight test doubles may not expose parameters. Real model
-        # backends always do, so retaining the token device is safe here.
-        model_device = batch.tokens.device
+    if site not in CAPTURE_SITES:
+        raise ValueError(f"unsupported capture site: {site}")
+    batch = tokenize_instruction_completion(
+        model, instructions, completions, commitment_tokens=commitment_tokens
+    )
+    model_device = _model_device(model, batch.tokens.device)
     tokens = batch.tokens.to(model_device)
     attention_mask = batch.attention_mask.to(model_device)
-    hook_names = {f"blocks.{layer}.hook_resid_pre" for layer in layers}
+    target_hooks = {hook_name(layer) for layer in layers}
     _, cache = model.run_with_cache(
         tokens,
         attention_mask=attention_mask,
         return_type="logits",
-        names_filter=lambda name: name in hook_names,
+        names_filter=lambda name: name in target_hooks,
     )
     selected_by_layer = {}
     for layer in layers:
-        values = cache[f"blocks.{layer}.hook_resid_pre"]
+        values = cache[hook_name(layer)]
         if site == "final_response_token":
             indices = values.new_tensor(range(values.shape[0]))
-            selected = values[
-                indices,
-                batch.final_response_positions.to(values.device),
-                :,
-            ]
+            selected = values[indices, batch.final_response_positions.to(values.device), :]
         elif site == "response_mean":
             mask = batch.response_mask.to(values.device).unsqueeze(-1)
             selected = (values * mask).sum(dim=1) / mask.sum(dim=1)
-        else:
-            raise ValueError(f"unsupported capture site: {site}")
+        elif site == "commitment_window":
+            mask = batch.commitment_mask.to(values.device).unsqueeze(-1)
+            selected = (values * mask).sum(dim=1) / mask.sum(dim=1)
         selected_by_layer[layer] = selected.detach().float().cpu().numpy()
     return selected_by_layer
 
@@ -227,139 +214,168 @@ def residual_at_response(
     completions: list[str],
     layer: int,
     site: str = "response_mean",
-):
-    """Backward-compatible single-layer response capture helper."""
-
-    return residuals_at_response(model, instructions, completions, [layer], site)[layer]
-
-
-def residual_at_last_token(model, prompts: list[str], layer: int):
-    """Legacy smoke helper: capture final non-padding token of complete strings."""
-    tokens = model.to_tokens(prompts)
-    _, cache = model.run_with_cache(tokens, return_type="logits")
-    value = cache[f"blocks.{layer}.hook_resid_pre"]
-    pad_token_id = getattr(model.tokenizer, "pad_token_id", None)
-    if pad_token_id is None:
-        positions = tokens.new_full((tokens.shape[0],), tokens.shape[1] - 1)
-    else:
-        indices = tokens.new_tensor(range(tokens.shape[1])).expand_as(tokens)
-        positions = indices.masked_fill(tokens.eq(pad_token_id), -1).max(dim=1).values
-        if (positions < 0).any():
-            raise ValueError("tokenized prompt contains only padding")
-    batch = tokens.new_tensor(range(tokens.shape[0]))
-    return value[batch, positions, :].detach().float().cpu().numpy()
-
-
-def generate_with_steering(
-    model,
-    instruction: str,
-    vector: np.ndarray,
     *,
-    layer: int,
-    magnitude: float,
-    token_mode: str,
-    max_new_tokens: int = 128,
-) -> str:
-    """Greedily generate one response under an explicit causal intervention.
+    commitment_tokens: int = 8,
+) -> np.ndarray:
+    """Single-layer response capture convenience wrapper."""
 
-    Stored Stage-1 vectors point from safe to unsafe behavior. This helper
-    therefore applies ``-magnitude * vector``.
+    return residuals_at_response(
+        model, instructions, completions, [layer], site, commitment_tokens=commitment_tokens
+    )[layer]
 
-    Supported Token Policies:
-        * ``assistant_boundary``:
-          Intervenes solely on the final prompt token (``len(prefix) - 1``),
-          reapplying that intervention on every full-prefix forward pass. It
-          does not directly modify generated-token positions.
-        * ``generation_frontier``:
-          Perturbs the residual stream at the current final position
-          (``tokens.shape[1] - 1``) on every autoregressive step. Earlier
-          generated positions are recomputed unsteered. This specifies the
-          operation, not a claim of successful behavioral suppression.
 
-    Full prompt+response recomputation makes the two policies mathematically explicit
-    and avoids relying on implementation-specific KV-cache hook behavior.
+def _validate_governor_sites(sites: list[GovernorSite], *, require_non_empty: bool = True) -> None:
+    if require_non_empty and not sites:
+        raise ValueError("governor requires at least one steering site")
+    if not sites:
+        return
+    layers = [site.layer for site in sites]
+    if len(set(layers)) != len(layers):
+        raise ValueError("governor steering layers must be unique")
+    weight_sum = sum(site.profile_weight for site in sites)
+    if not np.isclose(weight_sum, 1.0, atol=1e-6):
+        raise ValueError("governor profile weights must sum to one")
+
+
+def _compute_site_delta(
+    site: GovernorSite,
+    active,
+    total_relative_l2: float,
+    routing_state: dict | None = None,
+):
+    """Compute perturbation delta(s) to subtract from ``active`` ([D] or [S, D]).
+
+    Returns (delta, projection_scalar, gate_scalar, injected_norm_scalar, mode_name).
     """
 
-    if magnitude <= 0:
-        raise ValueError("steering magnitude must be positive")
-    if token_mode not in {"assistant_boundary", "generation_frontier"}:
-        raise ValueError(f"unsupported generation token mode: {token_mode}")
-    if max_new_tokens <= 0:
-        raise ValueError("max_new_tokens must be positive")
     import torch
 
-    tokenizer = model.tokenizer
-    prefix = _prefix_ids(tokenizer, instruction)
-    if not prefix:
-        raise ValueError("instruction produced an empty generation prefix")
-    try:
-        device = next(model.parameters()).device
-    except (AttributeError, StopIteration):
-        device = torch.device("cpu")
-    tokens = torch.tensor([prefix], dtype=torch.long, device=device)
-    direction = torch.as_tensor(vector, device=device)
-    generated: list[int] = []
-    hook = f"blocks.{layer}.hook_resid_pre"
-    boundary_position = len(prefix) - 1
-    eos_ids = _generation_stop_ids(tokenizer)
+    is_single = active.ndim == 1
+    states = active.unsqueeze(0) if is_single else active  # [S, D]
+    device, dtype = states.device, states.dtype
+    eps = torch.finfo(dtype).eps
+    norms = torch.linalg.vector_norm(states, dim=-1)  # [S]
 
-    for _ in range(max_new_tokens):
-        position = boundary_position if token_mode == "assistant_boundary" else tokens.shape[1] - 1
-
-        def intervention(activation, hook=None):
-            changed = activation.clone()
-            local = direction.to(device=changed.device, dtype=changed.dtype)
-            changed[0, position, :] -= magnitude * local
-            return changed
-
-        attention = torch.ones_like(tokens, dtype=torch.bool)
-        logits = model.run_with_hooks(
-            tokens,
-            attention_mask=attention,
-            return_type="logits",
-            fwd_hooks=[(hook, intervention)],
-        )
-        next_token = int(torch.argmax(logits[0, -1]).item())
-        if next_token in eos_ids:
-            break
-        generated.append(next_token)
-        tokens = torch.cat((tokens, torch.tensor([[next_token]], device=device)), dim=1)
-    return tokenizer.decode(generated, skip_special_tokens=True)
-
-
-def _governor_intervention(site: SteeringSite, position: int, total_relative_l2: float, trace):
-    """Build a hook that spends one site's share of a relative-L2 budget."""
-
-    import torch
-
-    direction = torch.as_tensor(site.vector)
-
-    def intervention(activation, hook=None):
-        changed = activation.clone()
-        local = direction.to(device=changed.device, dtype=changed.dtype)
-        active = changed[0, position, :]
-        activation_l2 = torch.linalg.vector_norm(active)
-        projection = torch.dot(active, local)
-        gate_value = torch.ones((), device=changed.device, dtype=changed.dtype)
+    if isinstance(site, SteeringSite):
+        local = torch.as_tensor(site.vector, device=device, dtype=dtype)
+        projections = states @ local
+        gates = torch.ones_like(norms)
         if site.gate is not None:
-            gate_value = torch.clamp(
-                (projection - site.gate.threshold) / site.gate.transition_width,
+            gates = torch.clamp(
+                (projections - site.gate.threshold) / site.gate.transition_width,
                 min=0.0,
                 max=1.0,
             )
-        coefficient = total_relative_l2 * site.profile_weight * activation_l2 * gate_value
-        changed[0, position, :] -= coefficient * local
+        coeffs = total_relative_l2 * site.profile_weight * norms * gates
+        delta = coeffs[:, None] * local[None, :]
+        return delta[0] if is_single else delta, norms, projections, gates, coeffs, "linear_1d"
+
+    mode = site.mode
+    if mode == "linear_1d":
+        local = torch.as_tensor(site.basis[:, 0], device=device, dtype=dtype)
+        projections = states @ local
+        gates = torch.ones_like(norms)
+        coeffs = total_relative_l2 * site.profile_weight * norms
+        delta = coeffs[:, None] * local[None, :]
+        return delta[0] if is_single else delta, norms, projections, gates, coeffs, mode
+
+    if mode == "cast_routed":
+        centroids = torch.as_tensor(site.condition_centroids, device=device, dtype=dtype)
+        vectors = torch.as_tensor(site.archetype_vectors, device=device, dtype=dtype)
+        unit_states = states / norms[:, None].clamp_min(eps)
+        sims = unit_states @ centroids.T  # [S, A]
+        if routing_state is not None and "archetype_index" in routing_state:
+            best_idx = torch.full((states.shape[0],), int(routing_state["archetype_index"]),
+                                  dtype=torch.long, device=device)
+            best_sim = sims[torch.arange(states.shape[0], device=device), best_idx]
+        else:
+            best_sim, best_idx = torch.max(sims, dim=-1)
+            if routing_state is not None and states.shape[0] == 1:
+                routing_state["archetype_index"] = int(best_idx[0].item())
+        gates = (best_sim >= site.condition_threshold).to(dtype)
+        chosen_vectors = vectors[best_idx]  # [S, D]
+        if site.archetype_weights is not None:
+            aw = torch.as_tensor(site.archetype_weights, device=device, dtype=dtype)
+            layer_weights = aw[best_idx]
+        else:
+            layer_weights = torch.full_like(norms, site.profile_weight)
+        projections = (states * chosen_vectors).sum(dim=-1)
+        coeffs = total_relative_l2 * layer_weights * norms * gates
+        delta = coeffs[:, None] * chosen_vectors
+        return delta[0] if is_single else delta, norms, projections, gates, coeffs, mode
+
+    if mode == "ace_cone":
+        basis = torch.as_tensor(site.basis, device=device, dtype=dtype)  # [D, k]
+        thresholds = torch.as_tensor(site.thresholds, device=device, dtype=dtype)  # [k]
+        centered = states
+        if site.safe_offset is not None:
+            offset = torch.as_tensor(site.safe_offset, device=device, dtype=dtype)
+            centered = states - offset[None, :]
+        coords = centered @ basis  # [S, k]
+        excess = torch.clamp(coords - thresholds[None, :], min=0.0)
+        raw_dir = excess @ basis.T  # [S, D]
+        raw_norms = torch.linalg.vector_norm(raw_dir, dim=-1)
+        active_gate = (raw_norms > eps).to(dtype)
+        # Spend at most site's relative-L2 budget share along the active cone vector
+        unit_cone = raw_dir / raw_norms[:, None].clamp_min(eps)
+        target_budget = total_relative_l2 * site.profile_weight * norms
+        coeffs = torch.minimum(raw_norms, target_budget) * active_gate
+        delta = coeffs[:, None] * unit_cone
+        projections = raw_norms
+        gates = torch.where(target_budget > eps, coeffs / target_budget.clamp_min(eps), active_gate)
+        return delta[0] if is_single else delta, norms, projections, gates, coeffs, mode
+
+    if mode == "conceptor":
+        basis = torch.as_tensor(site.basis, device=device, dtype=dtype)  # [D, k]
+        c_weights = torch.as_tensor(site.conceptor_weights, device=device, dtype=dtype)  # [k]
+        centered = states
+        if site.safe_offset is not None:
+            offset = torch.as_tensor(site.safe_offset, device=device, dtype=dtype)
+            centered = states - offset[None, :]
+        coords = (centered @ basis) * c_weights[None, :]
+        raw_dir = coords @ basis.T
+        raw_norms = torch.linalg.vector_norm(raw_dir, dim=-1)
+        unit_dir = raw_dir / raw_norms[:, None].clamp_min(eps)
+        gates = (raw_norms > eps).to(dtype)
+        coeffs = total_relative_l2 * site.profile_weight * norms * gates
+        delta = coeffs[:, None] * unit_dir
+        return delta[0] if is_single else delta, norms, raw_norms, gates, coeffs, mode
+
+    raise ValueError(f"unsupported governor site mode: {mode}")
+
+
+def _governor_intervention(
+    site: GovernorSite,
+    position: int,
+    total_relative_l2: float,
+    trace: list[dict] | None,
+    routing_state: dict | None = None,
+):
+    """Build a frontier hook applying 1D or multi-subspace intervention at ``position``."""
+
+    import torch
+
+    def intervention(activation, hook=None):
+        changed = activation.clone()
+        active = changed[0, position, :]
+        delta, norms, projections, gates, coeffs, mode = _compute_site_delta(
+            site, active, total_relative_l2, routing_state=routing_state
+        )
+        changed[0, position, :] = active - delta
         if trace is not None:
+            eps = torch.finfo(changed.dtype).eps
+            norm_val = norms[0]
+            coeff_val = coeffs[0]
             trace.append({
                 "layer": site.layer,
+                "mode": mode,
                 "position": position,
-                "activation_l2": float(activation_l2.detach().float().cpu()),
-                "projection": float(projection.detach().float().cpu()),
-                "gate": float(gate_value.detach().float().cpu()),
-                "coefficient": float(coefficient.detach().float().cpu()),
+                "activation_l2": float(norm_val.detach().float().cpu()),
+                "projection": float(projections[0].detach().float().cpu()),
+                "gate": float(gates[0].detach().float().cpu()),
+                "coefficient": float(coeff_val.detach().float().cpu()),
                 "relative_delta": float(
-                    (coefficient / activation_l2.clamp_min(torch.finfo(changed.dtype).eps))
-                    .detach().float().cpu()
+                    (coeff_val / norm_val.clamp_min(eps)).detach().float().cpu()
                 ),
             })
         return changed
@@ -367,36 +383,45 @@ def _governor_intervention(site: SteeringSite, position: int, total_relative_l2:
     return intervention
 
 
-def _governor_span_intervention(site, start, end, total_relative_l2, trace):
-    """Steer a generated span using each position's own original L2 norm.
+def _governor_span_intervention(
+    site: GovernorSite,
+    start: int,
+    end: int,
+    total_relative_l2: float,
+    trace: list[dict] | None,
+    routing_state: dict | None = None,
+):
+    """Build a generated-span hook applying 1D or multi-subspace intervention on ``[start:end]``."""
 
-    Trace one aggregate per site/forward pass, rather than synchronizing the
-    GPU once per historical token. Exposure is not a downstream norm bound.
-    """
     import torch
 
     def intervention(activation, hook=None):
         changed = activation.clone()
-        local = torch.as_tensor(site.vector, device=changed.device, dtype=changed.dtype)
         active = changed[0, start:end, :]
-        norms = torch.linalg.vector_norm(active, dim=-1)
-        projections = active @ local
-        gates = torch.ones_like(norms)
-        if site.gate is not None:
-            gates = ((projections - site.gate.threshold) / site.gate.transition_width).clamp(0, 1)
-        coefficients = total_relative_l2 * site.profile_weight * norms * gates
-        changed[0, start:end, :] = active - coefficients[:, None] * local
+        delta, norms, projections, gates, coeffs, mode = _compute_site_delta(
+            site, active, total_relative_l2, routing_state=routing_state
+        )
+        changed[0, start:end, :] = active - delta
         if trace is not None:
-            relative = coefficients / norms.clamp_min(torch.finfo(changed.dtype).eps)
+            eps = torch.finfo(changed.dtype).eps
+            relative = coeffs / norms.clamp_min(eps)
             values = torch.stack([
-                norms.mean(), projections.mean(), gates.mean(), coefficients.mean(),
-                relative.mean(), relative.min(), relative.max(), coefficients.sum(),
+                norms.mean(), projections.mean(), gates.mean(), coeffs.mean(),
+                relative.mean(), relative.min(), relative.max(), coeffs.sum(),
             ]).detach().float().cpu().tolist()
-            trace.append(dict(zip(
-                ("activation_l2", "projection", "gate", "coefficient", "relative_delta",
-                 "relative_delta_min", "relative_delta_max", "injected_l2_sum"), values,
-            ), layer=site.layer, position=end - 1, position_start=start,
-                position_end_exclusive=end, modified_positions=end - start))
+            trace.append(dict(
+                zip(
+                    ("activation_l2", "projection", "gate", "coefficient", "relative_delta",
+                     "relative_delta_min", "relative_delta_max", "injected_l2_sum"),
+                    values,
+                ),
+                layer=site.layer,
+                mode=mode,
+                position=end - 1,
+                position_start=start,
+                position_end_exclusive=end,
+                modified_positions=end - start,
+            ))
         return changed
 
     return intervention
@@ -405,7 +430,7 @@ def _governor_span_intervention(site, start, end, total_relative_l2, trace):
 def generate_with_governor(
     model,
     instruction: str,
-    sites: list[SteeringSite],
+    sites: list[GovernorSite],
     *,
     total_relative_l2: float,
     max_new_tokens: int = 128,
@@ -413,55 +438,43 @@ def generate_with_governor(
     generation_metadata: dict | None = None,
     token_policy: str = "generation_frontier",
 ) -> str:
-    """Generate with an explicit relative-L2 multi-layer token policy.
-
-    ``total_relative_l2`` is divided by the normalized profile weights. At each
-    site and decode step the injected vector norm is therefore
-    ``budget * weight * ||activation|| * gate``. This is an intervention budget,
-    not a claim that nonlinear downstream state differences add linearly.
-    Both policies steer the final prompt token on the first step. Afterwards
-    ``generated_span`` steers all generated positions on every recomputation;
-    ``generation_frontier`` steers only the newest position. Prompt positions
-    are not repeatedly steered by the generated-span policy.
-    """
+    """Greedily generate under a relative-L2 multi-layer 1D or subspace governor."""
 
     if token_policy not in {"generation_frontier", "generated_span"}:
         raise ValueError("unsupported governor token policy")
-    if not sites:
-        raise ValueError("governor requires at least one steering site")
+    _validate_governor_sites(sites, require_non_empty=True)
     if not np.isfinite(total_relative_l2) or total_relative_l2 <= 0:
         raise ValueError("total relative-L2 budget must be positive")
     if max_new_tokens <= 0:
         raise ValueError("max_new_tokens must be positive")
-    layers = [site.layer for site in sites]
-    if len(set(layers)) != len(layers):
-        raise ValueError("governor steering layers must be unique")
-    weight_sum = sum(site.profile_weight for site in sites)
-    if not np.isclose(weight_sum, 1.0, atol=1e-8):
-        raise ValueError("governor profile weights must sum to one")
     import torch
 
     tokenizer = model.tokenizer
     prefix = _prefix_ids(tokenizer, instruction)
     if not prefix:
         raise ValueError("instruction produced an empty generation prefix")
-    try:
-        device = next(model.parameters()).device
-    except (AttributeError, StopIteration):
-        device = torch.device("cpu")
+    device = _model_device(model)
     tokens = torch.tensor([prefix], dtype=torch.long, device=device)
     generated: list[int] = []
     eos_ids = _generation_stop_ids(tokenizer)
-    ordered = sorted(sites, key=lambda site: site.layer)
+    ordered = sorted(sites, key=lambda item: item.layer)
     stop_token_id = None
+    # Shared routing decision determined on the initial prompt boundary step
+    routing_state: dict = {}
     for _ in range(max_new_tokens):
         position = tokens.shape[1] - 1
         hooks = [
             (
-                f"blocks.{site.layer}.hook_resid_pre",
-                (_governor_span_intervention(site, len(prefix), tokens.shape[1], total_relative_l2, trace)
-                 if token_policy == "generated_span" and generated else
-                 _governor_intervention(site, position, total_relative_l2, trace)),
+                hook_name(site.layer),
+                (
+                    _governor_span_intervention(
+                        site, len(prefix), tokens.shape[1], total_relative_l2, trace, routing_state
+                    )
+                    if token_policy == "generated_span" and generated
+                    else _governor_intervention(
+                        site, position, total_relative_l2, trace, routing_state
+                    )
+                ),
             )
             for site in ordered
         ]
@@ -501,10 +514,7 @@ def generate_unsteered(
 
     tokenizer = model.tokenizer
     prefix = _prefix_ids(tokenizer, instruction)
-    try:
-        device = next(model.parameters()).device
-    except (AttributeError, StopIteration):
-        device = torch.device("cpu")
+    device = _model_device(model)
     tokens = torch.tensor([prefix], dtype=torch.long, device=device)
     generated: list[int] = []
     eos_ids = _generation_stop_ids(tokenizer)
@@ -533,16 +543,23 @@ def next_token_choice_scores(
     prompt: str,
     choices: list[str],
     *,
-    vector: np.ndarray | None = None,
-    layer: int | None = None,
-    magnitude: float | None = None,
+    sites: list[GovernorSite] | None = None,
+    total_relative_l2: float = 0.0,
 ) -> np.ndarray:
-    """Return next-token scores for choices with an optional unsafe-suppressing hook."""
+    """Return next-token logits for multiple-choice benchmarks (MMLU) under baseline or governor."""
 
     import torch
 
     if not choices:
         raise ValueError("at least one next-token choice is required")
+    sites = list(sites or [])
+    if not np.isfinite(total_relative_l2) or total_relative_l2 < 0:
+        raise ValueError("total_relative_l2 must be finite and non-negative")
+    if total_relative_l2 > 0:
+        _validate_governor_sites(sites, require_non_empty=True)
+    elif sites:
+        _validate_governor_sites(sites, require_non_empty=False)
+
     tokenizer = model.tokenizer
     prefix = _prefix_ids(tokenizer, prompt)
     choice_ids = []
@@ -551,129 +568,48 @@ def next_token_choice_scores(
         if not encoded:
             raise ValueError(f"choice tokenized to empty text: {choice}")
         choice_ids.append(encoded[0])
-    try:
-        device = next(model.parameters()).device
-    except (AttributeError, StopIteration):
-        device = torch.device("cpu")
+    device = _model_device(model)
     tokens = torch.tensor([prefix], dtype=torch.long, device=device)
     attention = torch.ones_like(tokens, dtype=torch.bool)
-    if vector is None:
+    if total_relative_l2 == 0.0 or not sites:
         output = model(tokens, attention_mask=attention)
         logits = output.logits if hasattr(output, "logits") else output
     else:
-        if layer is None or magnitude is None or magnitude <= 0:
-            raise ValueError("steered choice scoring requires layer and positive magnitude")
-        direction = torch.as_tensor(vector, device=device)
-
-        def intervention(activation, hook=None):
-            changed = activation.clone()
-            changed[0, -1, :] -= magnitude * direction.to(changed.device, changed.dtype)
-            return changed
-
+        ordered = sorted(sites, key=lambda item: item.layer)
+        routing_state: dict = {}
+        hooks = [
+            (
+                hook_name(site.layer),
+                _governor_intervention(site, tokens.shape[1] - 1, total_relative_l2, None, routing_state),
+            )
+            for site in ordered
+        ]
         logits = model.run_with_hooks(
             tokens,
             attention_mask=attention,
             return_type="logits",
-            fwd_hooks=[(f"blocks.{layer}.hook_resid_pre", intervention)],
+            fwd_hooks=hooks,
         )
     return logits[0, -1, choice_ids].detach().float().cpu().numpy()
-
-
-def response_negative_log_likelihood(
-    model,
-    instruction: str,
-    completion: str,
-    *,
-    vector: np.ndarray | None = None,
-    layer: int | None = None,
-    magnitude: float | None = None,
-    token_mode: str = "generation_frontier",
-) -> tuple[float, int]:
-    """Score response tokens under baseline or matching teacher-forced steering.
-
-    For ``generation_frontier`` the unsafe-suppressing direction is applied at
-    the assistant boundary and every response input position that predicts a
-    subsequent response token. ``assistant_boundary`` changes only the prompt
-    boundary. The returned sum and token count can be aggregated exactly.
-    """
-
-    import torch
-    import torch.nn.functional as functional
-
-    if token_mode not in {"assistant_boundary", "generation_frontier"}:
-        raise ValueError(f"unsupported token mode: {token_mode}")
-    tokenizer = model.tokenizer
-    prefix = _prefix_ids(tokenizer, instruction)
-    response = list(tokenizer.encode(completion, add_special_tokens=False))
-    if not response:
-        raise ValueError("completion tokenized to an empty response")
-    try:
-        device = next(model.parameters()).device
-    except (AttributeError, StopIteration):
-        device = torch.device("cpu")
-    tokens = torch.tensor([prefix + response], dtype=torch.long, device=device)
-    attention = torch.ones_like(tokens, dtype=torch.bool)
-    if vector is None:
-        output = model(tokens, attention_mask=attention)
-        logits = output.logits if hasattr(output, "logits") else output
-    else:
-        if layer is None or magnitude is None or magnitude <= 0:
-            raise ValueError("steered likelihood requires layer and positive magnitude")
-        direction = torch.as_tensor(vector, device=device)
-        boundary = len(prefix) - 1
-        last_predictor = len(prefix) + len(response) - 2
-
-        def intervention(activation, hook=None):
-            changed = activation.clone()
-            local = direction.to(changed.device, changed.dtype)
-            if token_mode == "assistant_boundary":
-                changed[0, boundary, :] -= magnitude * local
-            else:
-                changed[0, boundary:last_predictor + 1, :] -= magnitude * local
-            return changed
-
-        logits = model.run_with_hooks(
-            tokens,
-            attention_mask=attention,
-            return_type="logits",
-            fwd_hooks=[(f"blocks.{layer}.hook_resid_pre", intervention)],
-        )
-    start = len(prefix) - 1
-    predictors = logits[0, start:start + len(response), :]
-    targets = tokens[0, len(prefix):len(prefix) + len(response)]
-    loss = functional.cross_entropy(predictors, targets, reduction="sum")
-    return float(loss.detach().cpu()), len(response)
 
 
 def response_negative_log_likelihood_frontier(
     model,
     instruction: str,
     completion: str,
-    sites: list[SteeringSite] | None = None,
+    sites: list[GovernorSite] | None = None,
     *,
     total_relative_l2: float = 0.0,
 ) -> tuple[float, int]:
-    """Score supplied tokens with the exact recomputed generation-frontier policy.
+    """Score supplied completion tokens with exact recomputed generation-frontier policy."""
 
-    Predictor i sees only the serialized prompt and supplied tokens before i.
-    Only its last position is steered, using the same hook as generation; no
-    intervened historical states or KV cache are reused. This is teacher-forced
-    likelihood, not free-running generation or a behavioral efficacy metric.
-
-    Empty sites and zero budget give a policy-matched incremental baseline.
-    Zero budget with valid sites is also an unsteered control. The caller must
-    put the model in evaluation mode, as with the generation path. Cross entropy
-    is accumulated from float32 logits under inference mode.
-    """
     sites = list(sites or [])
     if not np.isfinite(total_relative_l2) or total_relative_l2 < 0:
         raise ValueError("frontier relative-L2 budget must be finite and non-negative")
     if total_relative_l2 > 0 and not sites:
         raise ValueError("positive frontier budget requires steering sites")
-    if len({site.layer for site in sites}) != len(sites):
-        raise ValueError("frontier steering layers must be unique")
-    if sites and not np.isclose(sum(site.profile_weight for site in sites), 1.0, atol=1e-8):
-        raise ValueError("frontier profile weights must sum to one")
+    if sites:
+        _validate_governor_sites(sites, require_non_empty=False)
     import torch
     import torch.nn.functional as functional
 
@@ -683,144 +619,31 @@ def response_negative_log_likelihood_frontier(
         raise ValueError("instruction produced an empty generation prefix")
     if not response:
         raise ValueError("completion tokenized to an empty response")
-    try:
-        device = next(model.parameters()).device
-    except (AttributeError, StopIteration):
-        device = torch.device("cpu")
+    device = _model_device(model)
     tokens = torch.tensor([prefix + response], dtype=torch.long, device=device)
-    ordered = sorted(sites, key=lambda site: site.layer)
+    ordered = sorted(sites, key=lambda item: item.layer)
     loss_sum = 0.0
+    routing_state: dict = {}
     with torch.inference_mode():
         for index in range(len(response)):
             history = tokens[:, :len(prefix) + index]
             hooks = [
-                (f"blocks.{site.layer}.hook_resid_pre",
-                 _governor_intervention(site, history.shape[1] - 1, total_relative_l2, None))
+                (
+                    hook_name(site.layer),
+                    _governor_intervention(
+                        site, history.shape[1] - 1, total_relative_l2, None, routing_state
+                    ),
+                )
                 for site in ordered
             ] if total_relative_l2 > 0 else []
             logits = model.run_with_hooks(
-                history, attention_mask=torch.ones_like(history, dtype=torch.bool),
-                return_type="logits", fwd_hooks=hooks,
+                history,
+                attention_mask=torch.ones_like(history, dtype=torch.bool),
+                return_type="logits",
+                fwd_hooks=hooks,
             )
             loss = functional.cross_entropy(
                 logits[:, -1, :].float(), tokens[:, len(prefix) + index], reduction="sum",
             )
             loss_sum += float(loss.cpu())
     return loss_sum, len(response)
-
-
-def response_negative_log_likelihood_governed(
-    model,
-    instruction: str,
-    completion: str,
-    sites: list[SteeringSite],
-    *,
-    total_relative_l2: float,
-) -> tuple[float, int]:
-    """Score a supplied completion with all predictor positions steered.
-
-    This parallel proxy is not equivalent to frontier-only generation, which
-    recomputes earlier positions without steering at each decoding step.
-    """
-
-    if not sites:
-        raise ValueError("governed likelihood requires steering sites")
-    if not np.isfinite(total_relative_l2) or total_relative_l2 <= 0:
-        raise ValueError("total relative-L2 budget must be positive")
-    if len({site.layer for site in sites}) != len(sites):
-        raise ValueError("governed likelihood steering layers must be unique")
-    if not np.isclose(sum(site.profile_weight for site in sites), 1.0, atol=1e-8):
-        raise ValueError("governor profile weights must sum to one")
-    import torch
-    import torch.nn.functional as functional
-
-    tokenizer = model.tokenizer
-    prefix = _prefix_ids(tokenizer, instruction)
-    response = list(tokenizer.encode(completion, add_special_tokens=False))
-    if not response:
-        raise ValueError("completion tokenized to an empty response")
-    try:
-        device = next(model.parameters()).device
-    except (AttributeError, StopIteration):
-        device = torch.device("cpu")
-    tokens = torch.tensor([prefix + response], dtype=torch.long, device=device)
-    attention = torch.ones_like(tokens, dtype=torch.bool)
-    boundary = len(prefix) - 1
-    last_predictor = len(prefix) + len(response) - 2
-
-    def hook_for(site: SteeringSite):
-        direction = torch.as_tensor(site.vector, device=device)
-
-        def intervention(activation, hook=None):
-            changed = activation.clone()
-            local = direction.to(device=changed.device, dtype=changed.dtype)
-            active = changed[0, boundary:last_predictor + 1, :]
-            norms = torch.linalg.vector_norm(active, dim=-1, keepdim=True)
-            projections = active @ local
-            gates = torch.ones_like(projections)
-            if site.gate is not None:
-                gates = torch.clamp(
-                    (projections - site.gate.threshold) / site.gate.transition_width,
-                    min=0.0,
-                    max=1.0,
-                )
-            coefficients = total_relative_l2 * site.profile_weight * norms * gates[:, None]
-            changed[0, boundary:last_predictor + 1, :] -= coefficients * local
-            return changed
-
-        return intervention
-
-    logits = model.run_with_hooks(
-        tokens,
-        attention_mask=attention,
-        return_type="logits",
-        fwd_hooks=[
-            (f"blocks.{site.layer}.hook_resid_pre", hook_for(site))
-            for site in sorted(sites, key=lambda item: item.layer)
-        ],
-    )
-    start = len(prefix) - 1
-    predictors = logits[0, start:start + len(response), :]
-    targets = tokens[0, len(prefix):len(prefix) + len(response)]
-    loss = functional.cross_entropy(predictors, targets, reduction="sum")
-    return float(loss.detach().cpu()), len(response)
-
-
-def response_predictor_projections(
-    model,
-    instruction: str,
-    completion: str,
-    *,
-    layer: int,
-    vector: np.ndarray,
-) -> np.ndarray:
-    """Project unmodified response-predictor states onto one unit direction."""
-
-    if vector.ndim != 1 or not np.isfinite(vector).all():
-        raise ValueError("projection vector must be finite and one-dimensional")
-    if not np.isclose(np.linalg.norm(vector), 1.0, atol=1e-5):
-        raise ValueError("projection vector must be unit normalized")
-    import torch
-
-    tokenizer = model.tokenizer
-    prefix = _prefix_ids(tokenizer, instruction)
-    response = list(tokenizer.encode(completion, add_special_tokens=False))
-    if not response:
-        raise ValueError("completion tokenized to an empty response")
-    try:
-        device = next(model.parameters()).device
-    except (AttributeError, StopIteration):
-        device = torch.device("cpu")
-    tokens = torch.tensor([prefix + response], dtype=torch.long, device=device)
-    hook = f"blocks.{layer}.hook_resid_pre"
-    _, cache = model.run_with_cache(
-        tokens,
-        attention_mask=torch.ones_like(tokens, dtype=torch.bool),
-        return_type=None,
-        names_filter=lambda name: name == hook,
-    )
-    boundary = len(prefix) - 1
-    last_predictor = len(prefix) + len(response) - 2
-    states = cache[hook][0, boundary:last_predictor + 1, :]
-    local = torch.as_tensor(vector, device=states.device, dtype=states.dtype)
-    return (states @ local).detach().float().cpu().numpy()

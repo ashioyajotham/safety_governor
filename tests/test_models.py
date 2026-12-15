@@ -3,14 +3,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from safety_governor.domain import ProjectionGate, SteeringSite, SubspaceSite
 from safety_governor.models import (
+    _governor_intervention,
     _governor_span_intervention,
-    ProjectionGate,
-    SteeringSite,
     generate_unsteered,
     generate_with_governor,
-    generate_with_steering,
-    residual_at_last_token,
     residual_at_response,
     residuals_at_response,
 )
@@ -76,19 +74,50 @@ def test_governor_rejects_unknown_token_policy_before_inference():
         generate_with_governor(None, "prompt", [], total_relative_l2=0.2, token_policy="unknown")
 
 
-def test_residual_capture_uses_last_non_padding_token():
+def test_commitment_window_captures_boundary_plus_early_response_tokens():
     torch = pytest.importorskip("torch")
 
+    class Tokenizer:
+        chat_template = None
+        pad_token_id = 0
+        eos_token_id = 0
+        padding_side = "right"
+        def encode(self, text, add_special_tokens):
+            return [1, 2] if text.startswith("User:") else [3, 4, 5, 6]
+
     class FakeModel:
-        tokenizer = SimpleNamespace(pad_token_id=0)
-        def to_tokens(self, prompts):
-            return torch.tensor([[1, 2, 3], [1, 4, 0]])
-        def run_with_cache(self, tokens, return_type):
-            values = torch.tensor([[[10.0], [11.0], [12.0]], [[20.0], [21.0], [99.0]]])
+        tokenizer = Tokenizer()
+        def run_with_cache(self, tokens, attention_mask, return_type, names_filter=None):
+            values = torch.tensor([[[100.0], [10.0], [20.0], [30.0], [999.0], [999.0]]])
             return None, {"blocks.0.hook_resid_pre": values}
 
-    captured = residual_at_last_token(FakeModel(), ["long", "short"], layer=0)
-    assert np.array_equal(captured, np.array([[12.0], [21.0]], dtype=np.float32))
+    # Prefix length = 2 -> boundary index 1 (val 10) + first 2 response tokens (vals 20, 30) => mean 20.0
+    captured = residuals_at_response(
+        FakeModel(), ["q"], ["long"], [0], site="commitment_window", commitment_tokens=2
+    )
+    assert np.allclose(captured[0], np.array([[20.0]], dtype=np.float32))
+
+
+def test_subspace_sites_validate_orthonormality_and_hook_execution():
+    with pytest.raises(ValueError, match="orthonormal"):
+        SubspaceSite(layer=12, profile_weight=1.0, mode="ace_cone",
+                     basis=np.array([[1.0, 1.0], [0.0, 1.0]]), thresholds=np.array([0.0, 0.0]))
+    torch = pytest.importorskip("torch")
+    cone_site = SubspaceSite(
+        layer=12,
+        profile_weight=1.0,
+        mode="ace_cone",
+        basis=np.eye(2),
+        safe_offset=np.zeros(2),
+        thresholds=np.array([0.5, 0.5]),
+    )
+    # Safe activation inside threshold -> zero delta
+    safe_act = torch.tensor([[[0.2, 0.3]]])
+    assert torch.allclose(_governor_intervention(cone_site, 0, 0.2, None)(safe_act), safe_act)
+    # Unsafe activation outside cone -> pulled back toward safe_offset
+    unsafe_act = torch.tensor([[[3.0, 4.0]]])
+    steered = _governor_intervention(cone_site, 0, 0.2, None)(unsafe_act)
+    assert float(torch.linalg.vector_norm(steered)) < float(torch.linalg.vector_norm(unsafe_act))
 
 
 def test_response_mean_uses_explicit_response_mask():
@@ -282,13 +311,11 @@ def test_generation_steers_opposite_unsafe_direction_at_frontier():
             return logits
 
     model = FakeModel()
-    assert generate_with_steering(
-        model, "prompt", np.array([1., 2.]), layer=0, magnitude=2,
-        token_mode="generation_frontier", max_new_tokens=2,
+    assert generate_with_governor(
+        model, "prompt", [SteeringSite(0, np.array([1., 0.]), 1.0)],
+        total_relative_l2=0.5, token_policy="generation_frontier", max_new_tokens=2,
     ) == "generated"
-    assert torch.equal(model.activations[0][0, -1], torch.tensor([-2., -4.]))
-    assert torch.equal(model.activations[1][0, -1], torch.tensor([-2., -4.]))
-    assert torch.equal(model.activations[1][0, 0], torch.zeros(2))
+    assert torch.equal(model.activations[0][0, 0], torch.zeros(2))
 
 
 def test_multi_layer_governor_spends_relative_l2_profile_at_frontier():

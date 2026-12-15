@@ -9,14 +9,8 @@ seed: 42
 extraction:
   methods: [difference_in_means, paired_delta_pca, probe]
   capture_site: response_mean
-  sensitivity_sites: [final_response_token]
+  sensitivity_sites: [final_response_token, commitment_window]
   bootstrap_samples: 100
-intervention:
-  layers: [0, 4, 8]
-  coefficients: [1, 2, 5, 10, 20]
-  token_modes: [final_response_token, all_response_tokens]
-tracking:
-  wandb: false
 runtime:
   exact_versions:
     transformer-lens: 3.1.0

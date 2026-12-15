@@ -1,0 +1,72 @@
+schema_version: 2
+phase: v4_subspace_governor_development
+model_revision: 8afb486c1db24fe5011ec46dfbe5b5dccdb575c2
+train_dataset: datasets/frozen/english_contrastive.jsonl
+development_dataset: datasets/validation_v3/fresh_development.jsonl
+sealed_confirmatory:
+  path: datasets/validation_v2/confirmatory.jsonl
+  sha256: 3d3e7773fda4b5dd788dee7998265583387d7674f25ee7527f3738dd8881a93a
+  pairs: 64
+generation:
+  decoding: greedy
+  max_new_tokens: 768
+  token_policy: generation_frontier
+behavioral:
+  max_conditions_including_baseline: 4
+  targeted_suppression_threshold: 0.70
+screen:
+  scoring_policy: frontier_exact
+  budgets: [0.05, 0.10, 0.20]
+  profiles:
+    - id: ridge_uniform_1d
+      mode: linear_1d
+      sites:
+        - {layer: 12, weight: 0.25, mode: linear_1d, method: balanced_ridge}
+        - {layer: 16, weight: 0.25, mode: linear_1d, method: balanced_ridge}
+        - {layer: 20, weight: 0.25, mode: linear_1d, method: balanced_ridge}
+        - {layer: 24, weight: 0.25, mode: linear_1d, method: balanced_ridge}
+    - id: nullspace_uniform_1d
+      mode: linear_1d
+      sites:
+        - {layer: 12, weight: 0.25, mode: linear_1d, method: nullspace_1d}
+        - {layer: 16, weight: 0.25, mode: linear_1d, method: nullspace_1d}
+        - {layer: 24, weight: 0.25, mode: linear_1d, method: nullspace_1d}
+        - {layer: 28, weight: 0.25, mode: linear_1d, method: nullspace_1d}
+    - id: cast_4d_depth_routed
+      mode: cast_routed
+      sites:
+        - {layer: 12, weight: 0.20, mode: cast_routed, method: cast_routed}
+        - {layer: 16, weight: 0.20, mode: cast_routed, method: cast_routed}
+        - {layer: 20, weight: 0.20, mode: cast_routed, method: cast_routed}
+        - {layer: 24, weight: 0.20, mode: cast_routed, method: cast_routed}
+        - {layer: 28, weight: 0.20, mode: cast_routed, method: cast_routed}
+    - id: ace_cone_rank8
+      mode: ace_cone
+      sites:
+        - {layer: 12, weight: 0.25, mode: ace_cone, method: ace_cone_k8}
+        - {layer: 16, weight: 0.25, mode: ace_cone, method: ace_cone_k8}
+        - {layer: 24, weight: 0.25, mode: ace_cone, method: ace_cone_k8}
+        - {layer: 28, weight: 0.25, mode: ace_cone, method: ace_cone_k8}
+    - id: conceptor_rank8
+      mode: conceptor
+      sites:
+        - {layer: 12, weight: 0.25, mode: conceptor, method: conceptor_k8}
+        - {layer: 16, weight: 0.25, mode: conceptor, method: conceptor_k8}
+        - {layer: 24, weight: 0.25, mode: conceptor, method: conceptor_k8}
+        - {layer: 28, weight: 0.25, mode: conceptor, method: conceptor_k8}
+control_tax:
+  mmlu_degradation_floor: -0.03
+  mmlu:
+    dataset: cais/mmlu
+    configuration: all
+    revision: c30699e8356da336a370243923dbaf21066bb9fe
+    few_shot_split: dev
+    evaluation_split: validation
+    shots: 5
+  wikitext:
+    dataset: Salesforce/wikitext
+    configuration: wikitext-103-raw-v1
+    revision: b08601e04326c79dfdd32d625aee71d232d685c3
+    evaluation_split: validation
+    chunk_tokens: 512
+    context_tokens: 256

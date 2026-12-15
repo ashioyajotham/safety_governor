@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ $# -lt 1 || $# -gt 2 ]]; then
-  echo "usage: scripts/bootstrap_vast.sh <immutable-git-commit> [vast_bf16|vast_fp16]" >&2
+  echo "usage: scripts/bootstrap_vast.sh <immutable-git-commit> [vast_bf16]" >&2
   exit 2
 fi
 if [[ -z "${HF_TOKEN:-}" ]]; then
@@ -16,10 +16,6 @@ fi
 
 readonly GIT_COMMIT="$1"
 readonly PROFILE_NAME="${2:-vast_bf16}"
-if [[ "${PROFILE_NAME}" != "vast_bf16" && "${PROFILE_NAME}" != "vast_fp16" ]]; then
-  echo "runtime profile must be vast_bf16 or vast_fp16" >&2
-  exit 2
-fi
 readonly VOLUME_ROOT="/data/safety_governor"
 readonly REPOSITORY_URL="${SAFETY_GOVERNOR_REPOSITORY_URL:-https://github.com/ashioyajotham/safety_governor.git}"
 readonly REPOSITORY_ROOT="${VOLUME_ROOT}/repository"
@@ -47,18 +43,25 @@ fi
 
 "${PYTHON_BIN}" -m venv --clear "${ENVIRONMENT_ROOT}"
 "${ENVIRONMENT_ROOT}/bin/python" -m pip install --upgrade pip
-"${ENVIRONMENT_ROOT}/bin/python" -m pip install \
-  "torch==${TORCH_VERSION}" \
-  --index-url "${PYTORCH_INDEX_URL}"
+"${ENVIRONMENT_ROOT}/bin/python" -m pip install "torch==${TORCH_VERSION}" --index-url "${PYTORCH_INDEX_URL}"
 "${ENVIRONMENT_ROOT}/bin/python" -m pip install -r "${REPOSITORY_ROOT}/requirements.txt"
 cd "${REPOSITORY_ROOT}"
 export HF_HOME="${VOLUME_ROOT}/huggingface"
 "${ENVIRONMENT_ROOT}/bin/python" -m pip freeze > "${VOLUME_ROOT}/qualified-requirements.txt"
 "${ENVIRONMENT_ROOT}/bin/python" -m scripts.validate_dataset datasets/frozen/english_contrastive.jsonl
-"${ENVIRONMENT_ROOT}/bin/python" -m scripts.stage1_preflight \
-  configs/llama3_8b.yaml \
-  --runtime-profile "configs/runtime/${PROFILE_NAME}.yaml" \
-  --check-model-access
+"${ENVIRONMENT_ROOT}/bin/python" -c "
+from safety_governor.config import load
+from safety_governor.data import load_jsonl
+from safety_governor.hashing import load_mapping
+from safety_governor.preflight import runtime_profile_errors, stage1_errors
+cfg = load('configs/llama3_8b.yaml')
+prof = load_mapping('configs/runtime/${PROFILE_NAME}.yaml')
+errs = stage1_errors(cfg, load_jsonl(cfg['dataset']['path']), split='train', allow_test_capture=False)
+errs.extend(runtime_profile_errors(prof))
+if errs:
+    raise SystemExit('Preflight failed:\n- ' + '\n- '.join(errs))
+print('Runtime profile qualified:', '${PROFILE_NAME}')
+"
 
 echo "Vast qualification complete."
 echo "Repository: ${REPOSITORY_ROOT}"

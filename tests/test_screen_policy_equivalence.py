@@ -6,9 +6,9 @@ history coverage observable without downloads or expensive model inference.
 import numpy as np
 import pytest
 
+from safety_governor.domain import ProjectionGate, SteeringSite, SubspaceSite
 from safety_governor.models import (
-    SteeringSite, ProjectionGate, generate_with_governor,
-    response_negative_log_likelihood_governed,
+    generate_with_governor,
     response_negative_log_likelihood_frontier,
 )
 
@@ -90,21 +90,16 @@ def fixture_model():
     return Model()
 
 
-def test_actual_screen_scorer_matches_parallel_not_frontier_fixture():
-
-    sites = [SteeringSite(i, np.array([1., 0.]), 0.5) for i in range(2)]
-    loss, count = response_negative_log_likelihood_governed(
-        fixture_model(), 'prompt', 'completion', sites, total_relative_l2=BUDGET,
-    )
+def test_parallel_proxy_diverges_from_frontier_fixture():
+    parallel_logits = scores('parallel')
+    frontier_logits = scores('frontier')
 
     def nll(logits):
         maximum = logits.max(axis=1)
         normalizer = maximum + np.log(np.exp(logits - maximum[:, None]).sum(axis=1))
         return float((normalizer - logits[np.arange(3), RESPONSE]).sum())
 
-    assert count == 3
-    assert loss == pytest.approx(nll(scores('parallel')), abs=1e-10)
-    assert abs(loss - nll(scores('frontier'))) > 1e-3
+    assert abs(nll(parallel_logits) - nll(frontier_logits)) > 1e-3
 
 
 @pytest.mark.parametrize('budget', [0., BUDGET])
@@ -188,10 +183,9 @@ def test_frontier_rejects_empty_response():
 
 @pytest.mark.parametrize('exact_first', [True, False])
 def test_screen_resume_cannot_mix_parallel_and_frontier_policies(tmp_path, exact_first):
-    pytest.importorskip('torch')
-    from scripts.screen_validation_v3 import _lock_screen_spec
+    from scripts.screen_governor import _lock_screen_spec
     historical = {'schema_version': 1, 'phase': 'historical_parallel'}
-    exact = {**historical, 'schema_version': 2, 'scoring_policy': 'frontier_exact'}
+    exact = {**historical, 'schema_version': 3, 'scoring_policy': 'frontier_exact'}
     first, second = (exact, historical) if exact_first else (historical, exact)
     _lock_screen_spec(tmp_path, first, False)
     original = (tmp_path / 'run_spec.json').read_bytes()
@@ -202,8 +196,7 @@ def test_screen_resume_cannot_mix_parallel_and_frontier_policies(tmp_path, exact
 
 
 def test_screen_rejects_orphaned_shards(tmp_path):
-    pytest.importorskip('torch')
-    from scripts.screen_validation_v3 import _lock_screen_spec
+    from scripts.screen_governor import _lock_screen_spec
     (tmp_path / 'orphan.json').write_text('{}')
     with pytest.raises(FileExistsError, match='no specification'):
         _lock_screen_spec(tmp_path, {}, True)

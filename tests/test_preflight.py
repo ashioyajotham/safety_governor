@@ -75,11 +75,7 @@ def test_runtime_profile_accepts_exact_qualified_environment(monkeypatch, tmp_pa
     monkeypatch.setenv("VAST_IMAGE", "pinned/image@sha256:example")
     lock = tmp_path / "environment.txt"
     lock.write_text("numpy==2.0.0\n", encoding="utf-8")
-    monkeypatch.setattr(
-        preflight.subprocess,
-        "run",
-        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="numpy==2.0.0\n"),
-    )
+    monkeypatch.setattr(preflight.metadata, "version", lambda _pkg: "2.0.0")
     profile = {
         "dtype": "bfloat16",
         "device": "cuda",
@@ -90,6 +86,8 @@ def test_runtime_profile_accepts_exact_qualified_environment(monkeypatch, tmp_pa
         "environment_lock": str(lock),
     }
     assert preflight.runtime_profile_errors(profile, tmp_path) == []
+    monkeypatch.setattr(preflight.metadata, "version", lambda _pkg: "1.26.0")
+    assert any("differs from lock" in e for e in preflight.runtime_profile_errors(profile, tmp_path))
 
 
 def test_runtime_profile_rejects_silent_bfloat_fallback(monkeypatch, tmp_path):

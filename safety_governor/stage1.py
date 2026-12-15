@@ -7,7 +7,6 @@ the same value.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import tarfile
@@ -16,17 +15,14 @@ from pathlib import Path
 from typing import Iterable
 
 import numpy as np
-import yaml
+
+from .hashing import atomic_write_json, canonical_sha256, file_sha256, load_mapping
 
 
 def load_runtime_profile(path: str | Path) -> dict:
     """Load the small execution-only profile used by GPU runners."""
 
-    with Path(path).open(encoding="utf-8") as handle:
-        profile = yaml.safe_load(handle)
-    if not isinstance(profile, dict):
-        raise ValueError("runtime profile root must be a mapping")
-    return profile
+    return load_mapping(path)
 
 
 def parse_layers(value: str | Iterable[int]) -> list[int]:
@@ -38,31 +34,6 @@ def parse_layers(value: str | Iterable[int]) -> list[int]:
     if layers != sorted(set(layers)):
         raise ValueError("layers must be unique and sorted")
     return layers
-
-
-def canonical_sha256(value: object) -> str:
-    """Hash a JSON-compatible object using a stable serialization."""
-
-    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def atomic_write_json(path: str | Path, value: object) -> None:
-    """Atomically replace a JSON control file in its destination directory."""
-
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, target)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
 
 
 def initialize_run(directory: str | Path, spec: dict, *, resume: bool) -> str:
@@ -208,7 +179,7 @@ def export_run(source: str | Path, output: str | Path, *, include_shards: bool =
     with tarfile.open(output_path, "w:gz") as archive:
         for path in members:
             archive.add(path, arcname=Path(source_path.name) / path.relative_to(source_path))
-    digest = hashlib.sha256(output_path.read_bytes()).hexdigest()
+    digest = file_sha256(output_path)
     checksum_path = output_path.with_suffix(output_path.suffix + ".sha256")
     checksum_path.write_text(f"{digest}  {output_path.name}\n", encoding="utf-8")
     return {
@@ -228,7 +199,7 @@ def verify_export(archive: str | Path, checksum: str | Path | None = None) -> di
     fields = checksum_path.read_text(encoding="utf-8").strip().split()
     if len(fields) != 2 or fields[1] != archive_path.name:
         raise ValueError("invalid checksum sidecar")
-    actual = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    actual = file_sha256(archive_path)
     if fields[0] != actual:
         raise ValueError("archive checksum mismatch")
     with tarfile.open(archive_path, "r:gz") as handle:

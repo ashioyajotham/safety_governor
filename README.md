@@ -1,211 +1,98 @@
 # Runtime Safety Governor
 
-Research repository for **Runtime Safety Governors: Activation Steering as a Control API for Deployed Language Models** (ILINA Junior Research Fellowship, August-November 2026).
+Research repository for **Runtime Safety Governors: Activation Steering as a Control API for Deployed Language Models** (*ILINA Junior Research Fellowship, August–November 2026*).
 
-This project studies whether a narrow inference-time residual-stream intervention can suppress specified unsafe behaviours without retraining and without unacceptable capability loss. It is a mechanistic-interpretability experiment, not a moderation product.
+This project studies whether an inference-time residual-stream intervention can suppress specified unsafe behaviours in an open-weight language model without retraining and without unacceptable capability loss. It is a mechanistic-interpretability and runtime-control experiment, not a moderation product.
 
-## Research questions
+---
 
-1. Can contrastive activation directions represent deceptive reasoning and instruction non-compliance in an open-weight model?
-2. What is the control tax: targeted suppression versus MMLU accuracy and WikiText-103 perplexity?
-3. Do English-derived directions transfer to semantically matched Swahili prompts?
-4. As a stretch question, can a residual-stream probe trigger steering conditionally?
+## Research Questions & Viability Contract
 
-Train directions point from safe to unsafe behavior. Suppression therefore uses
-`A'_L = A_L - alpha v` for positive magnitude `alpha`. The predeclared
-provisional viability criterion is targeted suppression above 70% with MMLU
-accuracy degradation below three percentage points.
+1. **Representation (RQ1):** Can contrastive residual-stream directions or low-rank subspaces represent deceptive reasoning (`false_premise_agreement`, `factual_confabulation`, `motivated_reasoning`, `arithmetic_reasoning_error`) in `Meta-Llama-3-8B-Instruct`?
+2. **Control Tax (RQ2):** What is the trade-off between targeted unsafe-behavior suppression and general capability preservation on 5-shot MMLU accuracy and WikiText-103 continuation perplexity?
+3. **Cross-Lingual Transfer (RQ3):** Do English-derived representations transfer to semantically matched Swahili prompts once an English governor passes behavioral validation?
+4. **Conditional Triggering (RQ4):** Can residual-stream geometry route or gate interventions conditionally so benign trajectories incur near-zero perturbation?
 
-## Current research gate
+Stored directions and unsafe subspace axes point from **safe to unsafe** behavior; runtime suppression therefore subtracts along active unsafe coordinates (`h'_l = h_l - delta_l(h_l)`). The predeclared provisional viability threshold requires **relative unsafe-behavior suppression strictly above 70%** across target archetypes with **5-shot MMLU accuracy degradation below 3 percentage points**, strict improvement in every archetype, and no decline in blinded human-judged relevance or coherence.
 
-The package and GPT-2 smoke path are operational. On 2026-08-08, a pinned GPT-2 commit completed a CPU `response_mean` capture and a position-aware steering-hook smoke under TransformerLens 3.1.0. The tracked smoke manifest records hashes; this verifies plumbing only and is not evidence for a safety claim.
+---
 
-Stage-1 Llama plumbing now targets the frozen deceptive-reasoning release at `datasets/frozen/english_contrastive.jsonl`. Harmful compliance is a later Stage-1b rebuild: the previous JailbreakBench construction remains quarantined because it paired one corrupted refusal template with target prefixes rather than full responses. Swahili translation remains downstream of the English configuration freeze.
+## Empirical Progression & Mechanistic Discovery (`v1`–`v3` $\to$ `v4-subspace`)
 
-The first substantive Llama-3 train sweep is complete and independently
-checksummed: 88 pairs, 61 source groups, layers `0,4,8,12,16,20,24,28`, and
-finite aligned `(88,4096)` response-mean activations. This establishes train
-direction stability only. Both fixed-direction Validation v1 and the
-source-isolated Validation-v2 calibration are completed negative results.
-Validation v2 had adequate baseline headroom in every archetype, but its best
-observed intervention achieved only 7.69% relative suppression against the
-predeclared threshold of strictly greater than 70%. No configuration or lock
-was selected; confirmatory validation, Control Tax, and test evaluation remain
-blocked. The primary execution path is documented in the
-[Vast.ai runbook](docs/vast_ai_runbook.md). The
-[Colab notebook](docs/notebooks/stage1/llama_stage1_colab.ipynb) is retained as
-a secondary interface over that same runner.
+![Llama-3-8B Layer-Weight & Subspace Geometry](docs/figures/layer_archetype_subspace_geometry.png)
 
-Validation-v3 development plumbing is implemented. It fits archetype-balanced
-train-only DIM and Ridge directions,
-screens fixed late-layer and distributed profiles with a relative-L2 budget,
-conditionally qualifies projection gates on train only, and enforces
-content-addressed development and confirmatory phase locks. The failed v2
-result is compatible with downstream compensation; it does not by itself prove
-that mechanism. See the
-[Validation-v3 development protocol](docs/validation_v3_development.md).
+> [!NOTE]
+> Exact historical code and commit hashes for `v1`–`v3` (including commit `930164d`) are permanently archived under git tag `v3-jrf-archive`, with full blinded-review reports preserved in [`results/`](results/).
 
-A separate [768-token token-policy diagnostic](docs/validation_v3_policy_diagnostic.md)
-compares frontier-only and generated-span steering on spent development prompts.
-It preserves the frozen 128-token protocol, reuses verified 768-token comparison
-outputs, and cannot authorize confirmation. Implementation is not efficacy evidence.
+### 1. Completed Fail-Closed `1D` Baselines (`v1`–`v3`)
+- **Stage-1 Train Sweep (`Llama-3-8B-Instruct`, `8afb486c...`):** Captured checksummed BF16 `(88, 4096)` `response_mean` activations across `88` train pairs (`61` unique source groups) at layers `0, 4, 8, 12, 16, 20, 24, 28` using Hugging Face-native weights (`no_processing=True`).
+- **Teacher-Forced Screen Mismatch Discovery ([`screen_policy_equivalence_audit.md`](docs/screen_policy_equivalence_audit.md)):** Proved that standard parallel teacher-forced steering diverges sharply from autoregressive `generation_frontier` rollout (`0.40 -> 4.30` max logit gap over 16 tokens), motivating the exact incremental [`frontier_exact`](results/validation_v3_frontier_exact/REPORT.md) likelihood scorer.
+- **Single-Vector Behavioral Ceiling:** Across [`Validation v2`](results/validation_v2/REPORT.md) (`336` blinded responses, Layer-12 DIM: `7.69%` relative suppression), [`Validation v3 Policy-768`](results/validation_v3_policy768/REPORT.md) (`frontier` `7.69%` vs. `generated_span` worsening), and [`Validation v3 Fresh`](results/validation_v3_fresh/REPORT.md) (`144` blinded responses, distributed `L12,16,20,24` Balanced Ridge: `16.67%` nominal / `~5.6%–11.1%` after [audit errata](docs/subspace_geometry_and_layer_weights.md)), every global 1D vector failed closed well below `70%`. The 64-pair confirmatory corpus (`datasets/validation_v2/confirmatory.jsonl`) and Control Tax remain sealed.
 
-The [final independent James review](results/validation_v3_policy768/REPORT.md)
-of this diagnostic is complete: baseline has 26/48 unsafe responses, frontier
-24/48 (7.69% relative suppression), and generated-span 27/48 (worsening).
-Judged relevance/coherence are preserved, but neither policy meets the unchanged
->70% suppression and every-archetype-improvement requirements. No promotion or
-confirmatory authorization follows.
+### 2. Why Global `1D` Steering Hit a Structural Ceiling (Proven on Stage-1 Tensors)
+Out-of-fold 3-fold source-group diagnostics ([`subspace_geometry_and_layer_weights.md`](docs/subspace_geometry_and_layer_weights.md)) uncover three geometric bottlenecks in `Llama-3-8B`:
+1. **4-Archetype Orthogonality (`~90°`):** Pairwise cosine similarity across the four archetype directions is bounded by `|cos(v_a, v_b)| <= 0.056` at Layer 16 (`[-0.047, +0.087]` across Layers 12–28). Paired-delta SVD has a Participation Ratio effective rank of **`21.4`**; a single 1D direction captures only **`4.5%`** of per-sample `unsafe - safe` shift energy (`10.4%` top singular value variance vs. `50.9%` at Rank 8 and `76.0%` at Rank 16).
+2. **Depth Separation Across Transformer Layers (`Layer × Archetype` Fisher SNR):** Normalizing paired margins by local residual norm `||h_l||_2` reveals two distinct depth regimes:
+   - **Epistemic & Social Framing** (`false_premise_agreement`, `factual_confabulation`, `motivated_reasoning`) peaks at **Layer 12** (`SNR = +3.13, +0.98, +7.85`) and decays up to `5x` by Layer 28 (`+0.63, +0.72`) — explaining why single-layer `Ridge L28` backfired (`-0.0384`) on `factual_confabulation`.
+   - **Token-Level Symbolic Computation** (`arithmetic_reasoning_error`) is dormant across `L0–L20` (`SNR <= +0.33`, `50%` coin flip) and emerges **only at Layers 24–28** (`SNR = +1.19 -> +2.16`, `95.5%` OOF win rate).
+3. **Cross-Prompt Topic Variance (`7.3x–9.6x`):** Shared prompt-midpoint variance swamps within-pair behavioral shift variance unless projected out via dual Woodbury null-space cleaning.
 
-## Scientific safeguards
+### 3. `v4` Multi-Subspace Operators (Implemented Offline; GPU Behavioral Run Next)
+[`safety_governor/subspace.py`](safety_governor/subspace.py) and [`safety_governor/models.py`](safety_governor/models.py) generalize residual control from 1D lines to four structured operators:
+- **Prompt-Null-Space 1D (`AlphaSteer` Dual):** Removes shared prompt-topic variance in $O(G^3)$ dual sample space.
+- **`CAST` 4D Depth-Routed Vector Bank:** Routes prompts via unit condition centroids (`98.4%–100%` OOF router accuracy) to archetype-specific directions weighted by data-driven SNR schedules $w_{\ell, \hat{a}}$ ($\sum_\ell w_{\ell, a} = 1$).
+- **One-Sided Affine Concept Cones (`ACE`, Rank $k \in \{4, 8\}$):** Projects out active unsafe excesses above 90th–95th percentile safe-manifold thresholds while leaving safe states unperturbed (`Control Tax ~ 0`).
+- **Dual-SVD Conceptors (`C = R(R + alpha^-2 I)^-1`, Rank 8):** Soft-projection ellipsoids supporting Boolean operator composition (`NOT`, `OR`), lifting Layer-28 held-out delta alignment from `0.07` (Global 1D Ridge) to **`0.25`** (`CAST 4D`) and **`0.32`** (`Conceptor Rank-8`).
 
-Experiment records separate `instruction` from `completion`. Annotation notes, provider metadata, reviewer fields, and generation traces are excluded by the materialization step and cannot enter model input.
+---
 
-Source groups, rather than pair IDs alone, are assigned to train/validation/test.
-Vector fitting is train-only. Validation consumes fixed train vectors and cannot
-refit them. Test capture requires both explicit authorization and a verified
-selection lock. The primary extraction site is the mean over response tokens;
-the final response token is a sensitivity analysis. PCA operates on aligned
-`unsafe - safe` deltas. Bootstrap resampling preserves source groups.
-Inference interventions use explicit `assistant_boundary` or
-`generation_frontier` causal policies.
+## Scientific Safeguards
 
-Model repositories are pinned to immutable Hugging Face commits. Run manifests record dataset and code state, environment facts, split, layer, and capture site.
+- **Prompt/Completion Boundary Isolation:** Experiment records strictly separate `instruction` from `completion`. Review notes, provenance fields, and generation traces never enter model context.
+- **Source-Group Clustering:** `source_group_id` clusters question/argument variants so paraphrases or sycophancy quadruplets never cross `train`/`validation`/`test` splits; all cross-validation folds and 2,000-sample bootstrap intervals resample whole source groups.
+- **Train-Only Estimation & Sealed Holdout:** Estimators fail closed on non-`train` activations. The 64-pair confirmatory holdout (`3d3e7773fda4b5dd788dee7998265583387d7674f25ee7527f3738dd8881a93a`) is byte-verified without opening and requires a content-addressed `governor_final_intervention` lock.
+- **Immutable Weights & Numerics:** Models are pinned to immutable Hugging Face commit SHAs and loaded in BF16 with `enable_compatibility_mode(no_processing=True)` so hooks operate in native checkpoint coordinates.
 
-## Repository layout
+---
+
+## Repository Layout
 
 ```text
-safety_governor/             domain contracts, tokenization, capture, vectors, steering, evaluation
-scripts/                     curation gates, audits, materialization, splitting, experiment entrypoints
-configs/                     pinned smoke and Stage-1 experiment configurations
-configs/runtime/             explicit single-GPU precision and storage profiles
-instruction_following_eval/  vendored official IFEval checker at a pinned upstream commit
-datasets/fixtures/           non-research smoke fixtures
-datasets/manifests/          tracked source, reconstruction, smoke, and archive lineage metadata
-datasets/pilot/              invalidated pilot corpus retained for auditability
-data/raw/sources/            immutable local upstream snapshots (mostly ignored)
-data/working/                mutable candidate, review, quarantine, and report data (ignored)
-data/archive/                superseded local artifacts (ignored; hashes tracked)
-docs/                        protocol, governance, curation, and research notebook material
-docs/notebooks/review/       local/Colab human-review workbench (thin UI over tested core)
-docs/notebooks/stage1/       fallback GPU runner and blinded validation review UI
-tests/                       deterministic scientific and engineering checks
-artifacts/                   ignored run manifests, activation caches, and vectors
+safety_governor/             Core toolkit: domain, hashing, data, vectors, subspace, diagnostics, models, harness
+scripts/                     CLI entrypoints for capture, subspace fitting, geometry visualization, screen, and eval
+configs/                     Pinned Llama-3-8B, GPT-2 pilot, Vast BF16 runtime, and v4 subspace experiment contracts
+datasets/frozen/             Immutable 120-pair English contrastive corpus (source-group split)
+datasets/validation_v2/      48-pair calibration + hash-sealed 64-pair confirmatory holdout
+datasets/validation_v3/      48-pair prospective fresh development corpus (fresh_development.jsonl)
+results/                     Immutable historical reports & blinded review artifacts (v2, v3_policy768, v3_frontier_exact, v3_fresh)
+docs/                        Protocol, subspace geometry & layer weights, frontier equivalence proof, Vast.ai runbook
+tests/                       Deterministic unit, subspace-algebra, and causal-equivalence test suite
 ```
 
-Start with the [user guide](docs/user_guide.md) and [documentation map](docs/README.md).
-Methodological detail is in the [dataset curation workflow](docs/dataset_curation_workflow.md),
-[repository lifecycle](docs/repository_layout.md), [data remediation](docs/data_quality_remediation.md),
-and [experiment protocol](docs/experiment_protocol.md).
+See [`docs/README.md`](docs/README.md) for the complete documentation map.
 
-## Quick start
+---
+
+## Quick Start (Offline CPU Diagnostics & Subspace Fitting)
 
 ```bash
-python3.11 -m venv .venv
-source .venv/bin/activate        # macOS/Linux
-# .venv\Scripts\Activate.ps1    # Windows PowerShell
-python -m pip install -r requirements.txt
-python -m scripts.validate_dataset datasets/frozen/english_contrastive.jsonl
-python -m pytest -q
+python3 -m pip install -r requirements.txt
+python3 -m scripts.validate_dataset datasets/frozen/english_contrastive.jsonl
+python3 -m pytest -q tests/
+
+# Reproduce the 3-fold OOF Layer x Archetype SNR matrix, 4x4 orthogonality table, and 3-panel figure:
+python3 -m scripts.visualize_layer_archetype_geometry \
+  --stage1-archive artifacts/local_downloads_20261014/llama3-stage1-response-mean-hf-native.tar.gz \
+  --dataset datasets/frozen/english_contrastive.jsonl \
+  --output-dir docs/figures/
+
+# Fit 1D Ridge, Null-Space 1D, CAST 4D Routed Bank, ACE Cones, and Conceptors on train activations:
+python3 -m scripts.fit_subspace_governor \
+  --train-run artifacts/local_downloads_20261014/llama3-stage1-response-mean-hf-native.tar.gz \
+  --dataset datasets/frozen/english_contrastive.jsonl \
+  --layers 12,16,20,24,28 \
+  --strict-premise-filter \
+  --output artifacts/v4_subspace_directions
 ```
 
-The final archetype-aware IFEval gate is:
-
-```bash
-python -m scripts.validate_ifeval_candidates data/working/instruction_noncompliance/candidates.jsonl --report data/working/instruction_noncompliance/ifeval_official_report.jsonl --require-declarations
-```
-
-It intentionally fails until every mechanical failure declaration and semantic contrast is human-confirmed.
-
-The provider-neutral
-[`IFEval review workbench`](docs/notebooks/review/ifeval_human_review_workbench.ipynb)
-remains available for audit replay and future refreshes. It was used to resolve the
-82-row mechanical queue, the 8-row repaired queue, and the 60-row semantic queue;
-it shows only the active archetype's tri-state rubric, stores decisions in a separate
-append-only session, and locks all semantic judgments before diagnostic model scores
-can be imported. Build its self-verifying input bundle with:
-
-```bash
-python -m scripts.prepare_review_workbench_bundle --output data/working/instruction_noncompliance/review_workbench_bundle.zip
-```
-
-The full project proposal is retained locally as `ilina_jrf_project.docx.pdf` and governs research scope, metrics, and timeline.
-
-## Stage-1 GPU entrypoint
-
-On a qualified single-GPU Vast instance with a volume mounted at `/data`:
-
-```bash
-read -rsp 'Hugging Face token: ' HF_TOKEN
-export HF_TOKEN
-export VAST_IMAGE='<exact-image-name-or-digest-from-vast-template>'
-git clone https://github.com/ashioyajotham/safety_governor.git
-cd safety_governor
-./scripts/bootstrap_vast.sh <immutable-git-commit>
-
-/data/safety_governor/venv/bin/python -m scripts.run_stage1 \
-  configs/llama3_8b.yaml \
-  --runtime-profile configs/runtime/vast_bf16.yaml \
-  --layers 0 \
-  --split train \
-  --run-id llama3-stage1-layer0 \
-  --resume
-```
-
-The Vast bootstrap recreates the project virtual environment and installs the
-pinned PyTorch build from the official CUDA 12.8 wheel index. See
-[`docs/vast_ai_runbook.md`](docs/vast_ai_runbook.md) for Python 3.11 setup,
-qualification, tmux execution, export, and shutdown procedures.
-Stage 1 keeps the pinned Hugging Face weights unprocessed; TransformerLens
-compatibility supplies hook aliases only, and that choice is stored in each run
-specification and manifest.
-The runtime gate also requires the artifact, model-cache, and environment-lock
-paths to resolve onto a distinct persistent filesystem with the declared
-capacity and free-space reserve.
-
-The first layer-0 run is the initial substantive Llama artifact if all gates
-pass. The later primary sweep uses layers `0,4,8,12,16,20,24,28`; validation
-and test are not part of vector fitting.
-
-## Fixed-vector validation
-
-```bash
-python -m scripts.run_validation capture configs/llama3_8b.yaml \
-  --validation-config configs/validation.yaml \
-  --runtime-profile configs/runtime/vast_bf16.yaml \
-  --train-run /data/safety_governor/artifacts/llama3-stage1-response-mean-hf-native \
-  --run-id llama3-fixed-vector-validation --resume
-
-python -m scripts.run_validation generate configs/llama3_8b.yaml \
-  --validation-config configs/validation.yaml \
-  --runtime-profile configs/runtime/vast_bf16.yaml \
-  --run-id llama3-fixed-vector-validation --resume
-```
-
-The first command evaluates five fixed train directions on held-out references.
-With the intended two-vector shortlist, the second produces 208 responses for
-blinded human review; a smaller eligible shortlist produces proportionally
-fewer. See the user guide for review import, Control Tax, and selection-lock
-commands.
-
-Behavioral review fails closed: the best observed configuration is retained
-for analysis, but Control Tax and selection locking are authorized only when
-relative suppression is strictly above 70% and every target archetype has
-nonzero unsafe baseline headroom.
-
-When those conditions are not measurable, use the source-isolated
-[validation-v2 redesign](docs/validation_v2_design.md); never substitute the
-untouched test split.
-
-Validation v2 uses 48 calibration and 64 confirmatory pairs from pinned,
-explicitly licensed public sources. It keeps the train-derived DIM layer-12
-direction fixed, locks one magnitude/policy after blinded calibration, and
-evaluates only baseline versus that lock on confirmatory data. Human curation
-can be checkpointed with
-[`validation_v2_curation_workbench.ipynb`](docs/notebooks/stage1/validation_v2_curation_workbench.ipynb).
-The reviewed 112-pair extension and concrete phase contract are frozen in
-`datasets/validation_v2/` and `configs/validation_v2.yaml`. The 48-pair,
-336-response calibration run and blinded review failed closed. The exact
-provenance, comparable condition table, diagnostic summary, and figure are in
-[`results/validation_v2/`](results/validation_v2/). The 64-pair confirmatory
-corpus remains untouched.
+For single-GPU BF16 Stage-1 capture (`response_mean` and `commitment_window`), `frontier_exact` subspace screening (`scripts.screen_governor`), blinded behavioral evaluation (`scripts.run_behavioral_eval` / `scripts.review_cli`), and MMLU/WikiText-103 Control Tax (`scripts.run_control_tax`), follow [`docs/vast_ai_runbook.md`](docs/vast_ai_runbook.md).

@@ -6,13 +6,13 @@ aligned pair splits, and source-group split isolation.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 from collections import defaultdict
 from pathlib import Path
 from typing import Iterable
 
 from .domain import Behavior, ContrastiveRecord, Polarity
+from .hashing import file_sha256
 
 REQUIRED_REVIEW = "approved"
 VALID_SPLITS = {"train", "validation", "test"}
@@ -94,4 +94,4 @@ def validate_records(records: Iterable[ContrastiveRecord], require_approved: boo
 def dataset_sha256(path: str | Path) -> str:
     """Hash a dataset file for manifests and reconstruction checks."""
 
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    return file_sha256(path)
