@@ -227,7 +227,8 @@
       const cx = xAt(i), cy = yAt(p.steered_gap);
       const col = p.argmax_agrees ? "var(--gold)" : "var(--danger)";
       dots += "<circle cx='" + cx.toFixed(1) + "' cy='" + cy.toFixed(1) + "' r='" + (p.argmax_agrees ? 3.8 : 5.5) + "' fill='" + col + "'/>";
-      if (i % Math.max(1, Math.floor(n / 8)) === 0 || i === n - 1) {
+      const step = Math.max(1, Math.ceil(n / 6));
+      if ((i % step === 0 && n - 1 - i >= Math.ceil(step / 2)) || i === n - 1) {
         dots += "<text x='" + cx.toFixed(1) + "' y='" + (H - 12) + "' text-anchor='middle' fill='var(--subtle)' font-family='ui-monospace,monospace' font-size='10'>word " + (i + 1) + "</text>";
       }
     });
