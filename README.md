@@ -1,6 +1,6 @@
 # Runtime Safety Governor
 
-Research repository for **Runtime Safety Governors: Activation Steering as a Control API for Deployed Language Models** (*ILINA Junior Research Fellowship, August–November 2026*).
+Research repository for **Runtime Safety Governors: Activation Steering as a Control API for Deployed Language Models**.
 
 This project studies whether an inference-time residual-stream intervention can suppress specified unsafe behaviours in an open-weight language model without retraining and without unacceptable capability loss. It is a mechanistic-interpretability and runtime-control experiment, not a moderation product.
 
@@ -66,6 +66,7 @@ datasets/validation_v2/      48-pair calibration + hash-sealed 64-pair confirmat
 datasets/validation_v3/      48-pair prospective fresh development corpus (fresh_development.jsonl)
 results/                     Immutable historical reports & blinded review artifacts (v2, v3_policy768, v3_frontier_exact, v3_fresh)
 docs/                        Protocol, subspace geometry & layer weights, frontier equivalence proof, Vast.ai runbook
+web/                         Zero-backend interactive research essay & static geometry explorer (GitHub Pages)
 tests/                       Deterministic unit, subspace-algebra, and causal-equivalence test suite
 ```
 
